@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "d365-security": {
+      "command": "C:\\path\\to\\D365McpServer\\publish\\D365McpServer.exe",
+      "args": [],
+      "env": {}
+    }
+  }
+}
