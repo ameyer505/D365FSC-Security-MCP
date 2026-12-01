@@ -12,7 +12,7 @@ using ModelContextProtocol.Client;
 // Key efficiency pattern:
 //   1. Connect to MCP server and discover tools ONCE
 //   2. Pre-fetch the role catalog ONCE (shared across all user analyses)
-//   3. Batch-analyze N users - each call only needs GetUserRoleAssignments
+//   3. Batch-analyze N users - each call only needs get_user_access_profile
 //   4. Run a cross-user summary with zero additional D365 calls
 // ---------------------------------------------------------------------------
 
@@ -22,7 +22,7 @@ var config = new ConfigurationBuilder()
     .Build();
 
 var anthropicApiKey = config["Anthropic:ApiKey"]!;
-var model            = config["Anthropic:Model"] ?? "claude-sonnet-4-6";
+var model            = config["Anthropic:Model"] ?? "claude-sonnet-5-5";
 var mcpExePath       = config["McpServer:ExecutablePath"]!;
 
 Console.WriteLine("=== D365 Security Role Analyzer - Programmatic Tool Calling ===\n");
@@ -54,11 +54,12 @@ Console.WriteLine($"    Found {mcpTools.Count} tools: {string.Join(", ", mcpTool
 // ---------------------------------------------------------------------------
 Console.WriteLine("[3] Pre-fetching security role catalog...");
 
+// Only roles that are actually assigned - keeps the shared context small.
 var rolesResult = await mcpClient.CallToolAsync(
-    "GetSecurityRoles",
-    new Dictionary<string, object?>());
+    "list_security_roles",
+    new Dictionary<string, object?> { ["assignedOnly"] = true });
 
-// MCP SDK 1.1.0: TextContentBlock is the derived type for text content.
+// MCP SDK 2.x: tools return structured content, and the same JSON is also sent as a TextContentBlock.
 // Fully-qualified to avoid ambiguity with Anthropic.SDK.Messaging.TextContent.
 var rolesJson = rolesResult.Content
     .OfType<ModelContextProtocol.Protocol.TextContentBlock>()
@@ -90,7 +91,7 @@ var usersToAnalyze = new[]
 var anthropicClient = new AnthropicClient(anthropicApiKey);
 
 var anthropicTools = mcpTools
-    .Where(t => t.Name is "GetUserRoleAssignments" or "RunODataQuery")
+    .Where(t => t.Name is "get_user_access_profile" or "get_role_details")
     .Select(t =>
     {
         var schemaNode = JsonNode.Parse(t.ProtocolTool.InputSchema.GetRawText())
@@ -183,13 +184,13 @@ static async Task<UserAnalysisResult> AnalyzeUserAsync(
         new Message(RoleType.User, $"""
             Analyze D365 security role assignments for user: {userId}
 
-            Security role catalog for this environment (for reference — do not call GetSecurityRoles):
+            Security role catalog for this environment (for reference — do not call list_security_roles):
             {rolesJson}
 
             Steps:
-            1. Call GetUserRoleAssignments to retrieve this user's current assignments
-            2. Identify any overly permissive or unusual roles
-            3. Flag potential Segregation of Duties (SoD) conflicts
+            1. Call get_user_access_profile to retrieve effective roles, license tier, and SoD violations
+            2. Identify any overly permissive or unusual roles (use get_role_details only if needed)
+            3. Explain any SoD violations the profile reports (they are evaluated against the environment's own rules)
             4. Give a brief risk assessment: Low / Medium / High with justification
 
             Be concise — this is one analysis in a batch.
@@ -236,7 +237,7 @@ static async Task<UserAnalysisResult> AnalyzeUserAsync(
 
             var mcpResult = await mcpClient.CallToolAsync(toolUse.Name, args);
 
-            // TextContentBlock is the derived type for text in MCP SDK 1.1.0
+            // TextContentBlock is the derived type for text in MCP SDK 2.x
             var resultText = mcpResult.Content
                 .OfType<ModelContextProtocol.Protocol.TextContentBlock>()
                 .FirstOrDefault()?.Text ?? "{}";

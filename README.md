@@ -1,6 +1,8 @@
-# D365 F&SC Security Analysis via MCP + Programmatic Tool Calling
+# D365 F&SC Security MCP Server
 
 Companion code for the blog post series **"Using Claude AI to Analyze D365 F&SC Security Data"**.
+
+A read-only [Model Context Protocol](https://modelcontextprotocol.io) server that lets Claude (or any MCP client) answer real security questions about a Dynamics 365 Finance & Supply Chain environment: *who can pay vendors, why is this user on an Enterprise license, which SoD rules are violated today, how different is our copied role from the standard one?*
 
 | Post | Approach | Best For |
 |------|----------|----------|
@@ -10,104 +12,160 @@ Companion code for the blog post series **"Using Claude AI to Analyze D365 F&SC 
 
 ---
 
-## Solution Structure
+## What's new in v2
+
+| Area | v1 | v2 |
+|------|----|----|
+| MCP spec | 2025-11-25 (SDK 1.1.0) | **2026-07-28** (SDK 2.4.0): stateless core, tool annotations, structured output with output schemas, titles, prompts, resources, server instructions |
+| Runtime | .NET 9 | **.NET 10 (LTS)** |
+| Data | `SystemUsers`, `SecurityUserRoles`, `SecurityRoles` | **The nine native security entities** from the *D365 Security Expert* export (users, role associations, roles, sub-roles, duties, privileges, permissions, SoD rules, SoD conflicts) |
+| Tools | 4 thin wrappers | **15 task-shaped tools** (access profiles, who-has-access, SoD evaluation, role comparison, license tiers…) |
+| Auth | MSAL client secret in `appsettings.json` | **Azure.Identity**: client secret (via user-secrets/env), certificate, Azure CLI, managed identity, or `DefaultAzureCredential` |
+| Reliability | Single page, no retries | Server-driven paging, row caps, 429 `Retry-After` handling, token caching, friendly errors |
+| Bugs fixed | Two methods named `GetUserRoleAssignments` (tool name collision), `$select` on non-existent fields, double-encoded filters, a new MSAL app per request (no token cache) | 🎉 |
+
+Everything is **read-only**: the server only issues `GET` requests, and every tool is annotated `readOnlyHint: true`.
+
+---
+
+## Solution structure
 
 ```
 D365ClaudeIntegration.sln
 │
-├── D365McpServer/                   # The MCP server
-│   ├── D365McpServer.csproj
-│   ├── appsettings.json             # D365 connection config
-│   ├── Program.cs                   # Host setup, stdio transport, DI wiring
-│   ├── Models/
-│   │   ├── D365Config.cs            # Config binding model
-│   │   └── D365Models.cs            # OData response models
-│   ├── Services/
-│   │   └── D365ODataService.cs      # MSAL auth + OData query execution
-│   └── Tools/
-│       └── D365SecurityTools.cs     # [McpServerTool] definitions
+├── D365McpServer/
+│   ├── Program.cs                       # Host, config precedence, stdio transport, MCP registration
+│   ├── appsettings.json                 # Environment URL, auth mode, caching, optional entity-set overrides
+│   ├── Configuration/D365Options.cs     # Typed + validated config
+│   ├── Auth/D365TokenProvider.cs        # Azure.Identity credential selection + token cache
+│   ├── OData/                           # Read-only OData client: paging, retries, error mapping, query builder
+│   ├── Security/
+│   │   ├── SecurityEntities.cs          # The 9 native entities and how to discover them
+│   │   ├── EntitySetResolver.cs         # Maps entities -> OData entity sets (config / candidates / discovery + probe)
+│   │   ├── SecurityDataService.cs       # Typed access + caching + role/sub-role graph helpers
+│   │   ├── SecurityAnalysisService.cs   # Access profiles, SoD evaluation, who-has-access, role compare, license tiers
+│   │   └── AccessLevels.cs              # Permission access levels + license tier ranking
+│   ├── Tools/                           # [McpServerTool] definitions
+│   ├── Prompts/SecurityPrompts.cs       # Reusable review workflows
+│   └── Resources/SecurityResources.cs   # Security-model reference doc
 │
-├── D365ProgrammaticClient/          # Programmatic tool calling demo
-│   ├── D365ProgrammaticClient.csproj
-│   ├── appsettings.json             # Anthropic API key + MCP server path
-│   └── Program.cs                   # Batch user analysis with shared role schema
-│
-└── claude_desktop_config_snippet.json   # Claude Desktop wiring
+├── D365ProgrammaticClient/              # Programmatic tool calling demo (batch user analysis)
+└── claude_desktop_config_snippet.json
 ```
 
 ---
 
-## Package Versions
+## The data: native security entities
 
-### D365McpServer
+These are the same entities in the **"AI Test"** data management project used by the D365 Security Expert work:
 
-| Package | Version |
-|---------|---------|
-| `ModelContextProtocol` | 1.1.0 |
-| `Microsoft.Extensions.Hosting` | 9.0.0 |
-| `Microsoft.Extensions.Http` | 9.0.0 |
-| `Microsoft.Identity.Client` | 4.67.2 |
-| `Microsoft.Extensions.Configuration.Json` | 9.0.0 |
-| `Microsoft.Extensions.Configuration.Binder` | 9.0.0 |
+| Key | Data entity | Used for |
+|-----|-------------|----------|
+| Users | `SystemUserEntity` | User accounts, enabled flag, company, account type |
+| UserRoleAssociations | `SystemSecurityUserRoleAssociationEntity` | Who has which role, manual vs automatic, enabled vs disabled |
+| Roles | `SystemSecurityRoleEntity` | Role catalog incl. **UserLicenseType** and AccessToSensitiveData |
+| SubRoles | `SystemSecuritySubRoleEntityV2` | Role-in-role nesting (any depth) |
+| RoleDuties | `SystemSecurityRoleDutyEntity` | Duties per role (SoD is evaluated at this level) |
+| RolePrivileges | `SystemSecurityPrivilegeEntity` | Privileges per role (large: always filtered) |
+| RolePermissions | `SystemSecurityPermissionEntity` | Effective object permissions per role (very large: always filtered) |
+| SodRules | `SystemSegregationOfDutiesRuleEntity` | The environment's own SoD rules |
+| SodConflicts | `SystemSegregationOfDutiesConflictEntity` | Conflicts D365 logged during assignment |
 
-### D365ProgrammaticClient
+**Entity-set names are discovered, not hard-coded.** OData entity-set names don't always match DMF entity names, so on first use the server reads the service document (`GET /data/`), tries known candidate names, then keyword matches, and **probes each candidate with `$top=1` to confirm it has the fields we rely on** (so a look-alike entity can't sneak in). Field casing is learned from the probe too (`UserId` vs `UserID` — D365 keeps us humble). If your environment differs, pin the names under `D365:EntitySets` in `appsettings.json`.
 
-| Package | Version |
-|---------|---------|
-| `Anthropic.SDK` | 5.10.0 |
-| `ModelContextProtocol` | 1.1.0 |
-| `Microsoft.Extensions.Configuration.Json` | 9.0.0 |
-| `Microsoft.Extensions.Configuration.Binder` | 9.0.0 |
-
-> **Note on Anthropic.SDK vs the official Anthropic package:** `Anthropic.SDK` (by tghamm) is the
-> community-built SDK used throughout this series for continuity with Parts 1 and 2. As of package
-> version 10+, a separate `Anthropic` NuGet package became the *official* Anthropic C# SDK with a
-> different API surface. This repo intentionally stays on `Anthropic.SDK` 5.x.
+Small sets (users, roles, assignments, sub-roles, duties, SoD) are cached for `CacheMinutes` (default 15). Privileges and permissions are always queried server-side with filters.
 
 ---
 
-## Prerequisites
+## MCP surface
 
-- .NET 9 SDK
+### Tools
+
+| Tool | What it answers |
+|------|-----------------|
+| `search_users` | Find a user's exact UserId by name/email/alias |
+| `get_user_access_profile` | One-call access review: effective roles (incl. sub-roles), license tier + driving roles, SysAdmin flag, SoD violations, logged conflicts |
+| `list_security_roles` | Role catalog with license type, assigned-user counts, sub-role counts |
+| `get_role_details` | Parent roles, nested sub-roles, duties (direct + inherited), assignments |
+| `get_role_privileges` | Privileges for a role (optionally incl. sub-roles), server-side search |
+| `get_role_permissions` | Object-level permissions with a summary by resource type × highest access |
+| `compare_roles` | Duty- or privilege-level diff + Jaccard similarity (great for "how far has our copy drifted?") |
+| `find_access` | **Who can do X?** for a role, duty, privilege, or securable object (wildcards OK) |
+| `list_sod_rules` | The environment's SoD rules |
+| `list_sod_conflicts` | What D365 has logged |
+| `evaluate_sod` | Live evaluation of assignments against the SoD rules, flagging violations that were never logged |
+| `get_license_summary` | Users by highest role-declared license and the roles that push them there |
+| `get_server_status` | Connectivity check, entity mappings, cache state, cache reset |
+| `discover_entity_sets` | Browse the OData service document |
+| `run_odata_query` | Read-only escape hatch for anything else (no absolute URLs, `$batch`, or `$metadata`) |
+
+All tools return **structured content with an output schema**, plus the same JSON as text for older clients.
+
+### Prompts
+
+`user_access_review`, `sod_risk_review`, `license_optimization_review`, `role_design_review` — reusable workflows that tell the model which tools to call and in what order, so reviews come out consistent.
+
+### Resources
+
+`d365security://reference/security-model` — a short primer on the F&SC security model and the entities above.
+
+---
+
+## Setup
+
+### Prerequisites
+
+- .NET 10 SDK
 - A D365 F&SC environment (sandbox is fine)
-- An Azure AD App Registration with D365 API permissions (same setup as Part 2)
-- Claude Desktop — for interactive MCP use
-- An Anthropic API key — for the programmatic client
+- A Microsoft Entra app registration, added in D365 under **System administration > Setup > Microsoft Entra applications** and mapped to a D365 user
+- Claude Desktop (interactive) and/or an Anthropic API key (programmatic client)
 
----
+> **Least privilege:** map the app to a user with a dedicated *read-only* role that can view the nine entities above — not System administrator. An AI with SysAdmin "just for testing" is how security talks get their best war stories.
 
-## Setup: D365McpServer
+### 1. Configure the environment
 
-### 1. Configure D365 Connection
-
-Edit `D365McpServer/appsettings.json`:
+`D365McpServer/appsettings.json`:
 
 ```json
 {
   "D365": {
-    "TenantId": "your-azure-ad-tenant-id",
-    "ClientId": "your-app-registration-client-id",
-    "ClientSecret": "your-client-secret",
     "ResourceUrl": "https://your-env.sandbox.operations.dynamics.com",
-    "ApiVersion": "7.0"
+    "TenantId": "your-tenant-id",
+    "ClientId": "your-app-registration-client-id",
+    "AuthMode": "ClientSecret"
   }
 }
 ```
 
-### 2. Build and Publish
+### 2. Keep the secret out of the file
 
 ```bash
 cd D365McpServer
-dotnet build -c Release
+dotnet user-secrets set "D365:ClientSecret" "<your-secret>"
+```
+
+…or set the `D365__ClientSecret` environment variable (e.g. in the `env` block of the Claude Desktop config). Config precedence is `appsettings.json` → user-secrets → environment variables → command line.
+
+**Auth modes** (`D365:AuthMode`):
+
+| Mode | Use when |
+|------|----------|
+| `ClientSecret` | Quick start (secret from user-secrets/env) |
+| `Certificate` | Anything long-lived. Set `CertificatePath` (+ `CertificatePassword` if needed) |
+| `AzureCli` | Local dev as *yourself* after `az login` (D365 security applies to your user) |
+| `ManagedIdentity` | Hosted in Azure. Leave `ClientId` blank for system-assigned |
+| `Default` | `DefaultAzureCredential` chain |
+
+### 3. Build and publish
+
+```bash
+cd D365McpServer
 dotnet publish -c Release -o ./publish
 ```
 
-### 3. Configure Claude Desktop
+### 4. Add to Claude Desktop
 
-Add to your Claude Desktop config file:
-
-- **Windows:** `%APPDATA%\Claude\claude_desktop_config.json`
-- **macOS:** `~/Library/Application Support/Claude/claude_desktop_config.json`
+`%APPDATA%\Claude\claude_desktop_config.json` (Windows) or `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS):
 
 ```json
 {
@@ -121,187 +179,63 @@ Add to your Claude Desktop config file:
 }
 ```
 
-Fully restart Claude Desktop after saving. Verify the server connected via **Settings → Developer → MCP Servers** — it should show a green status indicator. MCP server logs are written to stderr and can be found in `%APPDATA%\Claude\logs\` on Windows.
+Restart Claude Desktop. Logs go to stderr and land in `%APPDATA%\Claude\logs\mcp-server-d365-security.log`.
 
-### 4. Test Interactively
+### 5. Smoke test
 
-Open a new Claude Desktop conversation and try:
+Ask Claude:
 
 ```
-Show me all active users in the USMF company, then pull the role
-assignments for the first 3 users you find.
+Run get_server_status with validate=true, then give me an access profile for SARA.
 ```
 
-Claude will discover and call your MCP tools automatically.
+`validate=true` resolves all nine entities up front, so any naming or permission issue shows up immediately (with a hint on how to fix it) instead of halfway through a review.
+
+Then try the good stuff:
+
+```
+Who can maintain vendor master data AND process vendor payments? Are any of them violating our SoD rules?
+```
+
+```
+Which roles are pushing the most users onto Enterprise licenses?
+```
+
+```
+Compare our FpSecurityConfig role to the standard Accountant role.
+```
 
 ---
 
-## Setup: D365ProgrammaticClient
+## Programmatic client
 
-### 1. Configure
-
-Edit `D365ProgrammaticClient/appsettings.json`:
-
-```json
-{
-  "Anthropic": {
-    "ApiKey": "sk-ant-...",
-    "Model": "claude-sonnet-4-6"
-  },
-  "McpServer": {
-    "ExecutablePath": "C:\\path\\to\\D365McpServer\\publish\\D365McpServer.exe"
-  }
-}
-```
-
-### 2. Update the User List
-
-In `D365ProgrammaticClient/Program.cs`, update the `usersToAnalyze` array with real user IDs from your environment.
-
-### 3. Run
+`D365ProgrammaticClient` shows the token-saving batch pattern: fetch the tool list once, pre-fetch the (assigned) role catalog once, and register only the tools the batch needs (`get_user_access_profile`, `get_role_details`).
 
 ```bash
 cd D365ProgrammaticClient
 dotnet run
 ```
 
-Results are written to `analysis-results.json` in the build output directory.
+Edit `usersToAnalyze` in `Program.cs` and `appsettings.json` (API key, model, server path) first. It still uses the community `Anthropic.SDK` 5.x for continuity with Parts 1 and 2; the official `Anthropic` NuGet package has a different API surface.
 
 ---
 
-## MCP Tools Exposed
+## Troubleshooting
 
-| Tool | Description |
-|------|-------------|
-| `GetUsers` | List D365 users, optionally filtered by company and/or enabled status |
-| `GetSecurityRoles` | Retrieve the full security role catalog |
-| `GetUserRoleAssignments` | Get all role assignments for a specific user |
-| `RunODataQuery` | Execute any arbitrary OData query (power user escape hatch) |
-
----
-
-## How Programmatic Tool Calling Saves Tokens
-
-When Claude calls tools interactively via Claude Desktop, the full tool schema is sent on every API call. For batch operations this adds up fast.
-
-The programmatic client avoids this by:
-
-1. **Fetching the tool schema once** via `ListToolsAsync()` and reusing it across all calls
-2. **Pre-fetching the role catalog once** directly via `CallToolAsync("GetSecurityRoles")`, then injecting it as prompt context rather than letting Claude call the tool on each iteration
-3. **Registering only the tools Claude needs** for the batch — omitting `GetUsers` and `GetSecurityRoles` from the schema entirely reduces per-call input tokens
-
-**Rough token comparison for a 20-user batch:**
-
-| Approach | Estimated Input Tokens |
-|----------|----------------------|
-| Interactive (schema on every call) | ~16,000 |
-| Programmatic (schema once + pre-fetched catalog) | ~4,000 |
-
-The savings grow linearly with user count and schema complexity.
+| Symptom | Fix |
+|---------|-----|
+| `Invalid D365 configuration` on startup | The message lists exactly which settings are missing/placeholder. |
+| `401 Unauthorized` | App isn't registered in D365 *Microsoft Entra applications*, or is mapped to a disabled user. |
+| `403 Forbidden` on one entity | The mapped user's role can't view that entity. Add view access for it. |
+| `Could not find an OData entity set for …` | Run `discover_entity_sets` (keyword `Security`), confirm the entity is public/OData-enabled, then pin it in `D365:EntitySets`. |
+| Results look stale after a role change | `get_server_status` with `clearCache=true`. |
+| Something writes to stdout and the client disconnects | Only MCP JSON-RPC may use stdout. All logging is configured for stderr; keep it that way in any extensions. |
+| `429` errors | D365 priority-based throttling. The server already retries with `Retry-After`; narrow the query or lower `PageSize`. |
 
 ---
 
-## Enterprise Option: HTTP/SSE Transport
+## Notes on interpretation
 
-The blog post uses stdio for simplicity — Claude Desktop spawns the server as a local process. For a centrally hosted team deployment, switch to HTTP/SSE by replacing `.WithStdioServerTransport()` in `D365McpServer/Program.cs` with:
-
-```csharp
-.WithHttpServerTransport(options => options.Port = 5050)
-```
-
-Then point Claude Desktop at the URL instead of an executable:
-
-```json
-{
-  "mcpServers": {
-    "d365-security": {
-      "url": "http://your-server:5050/sse"
-    }
-  }
-}
-```
-
-Host in Azure Container Apps behind Azure API Management for auth, rate limiting, and centralized audit logging — giving your entire D365 security team access through a single managed integration without needing local credentials.
-
----
-
-## Build Troubleshooting
-
-This section documents every breaking change encountered building this solution against the current package versions. Hopefully this saves you from the same debugging loop.
-
-### Solution Structure (CS8802)
-
-Both projects must be in their own subdirectories under the `.sln` file. If you see `CS8802: Only one compilation unit can have top-level statements`, the most likely cause is stale files from a previous session being picked up by the compiler. Ensure only one `Program.cs` exists per project folder.
-
-### ModelContextProtocol 1.1.0 — Breaking Changes from 0.2.x
-
-| Area | Old API | New API |
-|------|---------|---------|
-| Client creation | `McpClientFactory.CreateAsync()` | `McpClient.CreateAsync()` |
-| Transport namespace | `ModelContextProtocol.Protocol.Transport` | `ModelContextProtocol.Client` |
-| Client type | `IMcpClient` (interface) | `McpClient` (concrete class) |
-| Tool schema access | `tool.InputSchema` | `tool.ProtocolTool.InputSchema` (returns `JsonElement`) |
-| Tool result text | `ContentBlock.Text` | Cast to `TextContentBlock` first (see below) |
-
-**Reading text from a tool result:**
-
-`CallToolAsync` returns `IList<ContentBlock>`. The base `ContentBlock` class does not expose `.Text` — you must cast to the `TextContentBlock` subtype. Use the fully-qualified name to avoid ambiguity with `Anthropic.SDK.Messaging.TextContent`:
-
-```csharp
-var text = result.Content
-    .OfType<ModelContextProtocol.Protocol.TextContentBlock>()
-    .FirstOrDefault()?.Text ?? "{}";
-```
-
-**Converting MCP tool definitions to Anthropic.SDK tools:**
-
-`McpClientTool.ProtocolTool.InputSchema` is a `JsonElement`. Parse it to `JsonNode` for the `Function` constructor:
-
-```csharp
-var schemaNode = JsonNode.Parse(t.ProtocolTool.InputSchema.GetRawText()) ?? new JsonObject();
-var tool = (Common.Tool) new Function(t.Name, t.Description ?? string.Empty, schemaNode);
-```
-
-### Anthropic.SDK 5.x — Breaking Changes from 3.x
-
-| Area | Old type | New type |
-|------|----------|----------|
-| Text response content | `TextBlock` | `TextContent` |
-| Tool call request from Claude | `ToolUseBlock` | `ToolUseContent` |
-| Tool result back to Claude | `ToolResultBlock` | `ToolResultContent` |
-| Tool list parameter | `IList<Messaging.Tool>` | `IList<Common.Tool>` |
-| Tool definition | `new Tool { Name, Description, InputSchema }` | `new Function(name, description, JsonNode)` |
-
-**`ToolResultContent.Content` is `List<ContentBase>`, not `string`:**
-
-Even though the Anthropic API accepts a plain string for tool results at the protocol level, the C# SDK requires a typed list:
-
-```csharp
-// Incorrect — does not compile
-new ToolResultContent { ToolUseId = id, Content = "result text" }
-
-// Correct
-new ToolResultContent
-{
-    ToolUseId = id,
-    Content   = new List<ContentBase> { new TextContent { Text = "result text" } }
-}
-```
-
-**`Message.Content` is `List<ContentBase>`, not `string`:**
-
-```csharp
-// Incorrect — does not compile
-new Message { Role = RoleType.User, Content = "your prompt" }
-
-// Correct — use the constructor overload
-new Message(RoleType.User, "your prompt")
-```
-
-### Anthropic.SDK 5.x — NU1015 Package Error
-
-If you see `NU1015: The following PackageReference item(s) do not have a version specified`, bump `Anthropic.SDK` to `5.10.0` or later. Earlier 3.x versions have a transitive dependency conflict with .NET 9 that triggers this error.
-
-### DotnetToolReference Error
-
-If you see `Package 'mcpclient x.x.x' has a package type 'DotnetTool' that is not supported`, your `.csproj` has a stale `<DotnetToolReference>` entry from a previous session. Remove it — the `.csproj` files in this repo do not contain one.
+- **System administrator** (`-SYSADMIN-`) has no duty/privilege rows; it bypasses security. Tools call this out explicitly rather than reporting "no access".
+- **License types** are what each role declares. That is a role-design signal, not the official entitlement calculation — confirm with the User security governance / license reports before re-licensing anyone.
+- **SoD** evaluation uses *your* environment's rules at the duty level, including duties inherited through sub-roles. No rules defined = nothing to evaluate (the tools will say so).
