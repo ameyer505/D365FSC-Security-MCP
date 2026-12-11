@@ -99,7 +99,9 @@ public sealed class DiagnosticsTools(
 
             if (string.IsNullOrWhiteSpace(path))
                 throw new McpException("odataPath is required, e.g. \"SystemUsers?$top=10\".");
-            if (path.Contains("://", StringComparison.Ordinal) || path.StartsWith("//", StringComparison.Ordinal) || path.Contains("..", StringComparison.Ordinal))
+            // Only the part before '?' decides where the request goes; a filter value may legitimately contain "://" or "..".
+            var target = path.Split('?', 2)[0];
+            if (target.Contains("://", StringComparison.Ordinal) || target.StartsWith("//", StringComparison.Ordinal) || target.Contains("..", StringComparison.Ordinal))
                 throw new McpException("odataPath must be relative to /data/ (no absolute URLs or '..').");
             if (path.StartsWith("$batch", StringComparison.OrdinalIgnoreCase) || path.StartsWith("$metadata", StringComparison.OrdinalIgnoreCase))
                 throw new McpException("$batch and $metadata are not allowed ($metadata is hundreds of MB). Use discover_entity_sets instead.");
